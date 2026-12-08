@@ -1,4 +1,5 @@
 import WebSocket from 'ws'
+import { backoffDelay, retrySeconds } from '../backoff'
 import { parseIrcLine, type IrcMessage } from './parser'
 
 export type IrcState = 'connecting' | 'connected' | 'disconnected'
@@ -9,7 +10,13 @@ export interface TwitchIrcHandlers {
 }
 
 const URL = 'wss://irc-ws.chat.twitch.tv:443'
+const BASE_BACKOFF = 1_000
 const MAX_BACKOFF = 30_000
+
+function clip(text: string, max = 80): string {
+  const clean = text.replace(/\s+/g, ' ').trim()
+  return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean
+}
 
 /**
  * Anonymous read-only Twitch IRC connection over WebSocket.
@@ -24,22 +31,29 @@ export class TwitchIrc {
   private attempts = 0
   private stopped = false
   private state: IrcState = 'disconnected'
+  private lastDetail: string | undefined
+  private lastError: string | undefined
 
   constructor(private handlers: TwitchIrcHandlers) {}
 
   connect(): void {
     this.stopped = false
-    this.open()
+    this.attempts = 0
+    this.clearReconnectTimer()
+    if (!this.ws) this.open()
   }
 
   private open(): void {
-    if (this.ws) return
+    if (this.stopped || this.ws) return
     this.setState('connecting')
     const ws = new WebSocket(URL)
     this.ws = ws
 
     ws.on('open', () => {
+      if (this.ws !== ws) return
+      // A live connection resets the backoff ladder.
       this.attempts = 0
+      this.lastError = undefined
       this.setState('connected')
       this.send('CAP REQ :twitch.tv/tags twitch.tv/commands')
       this.send('PASS SCHMOOPIIE')
@@ -49,6 +63,9 @@ export class TwitchIrc {
     })
 
     ws.on('message', (data) => {
+      if (this.ws !== ws) return
+      // Any traffic proves the socket is healthy: reset the ladder quietly.
+      this.attempts = 0
       const text = data.toString()
       for (const line of text.split('\r\n')) {
         if (!line) continue
@@ -59,14 +76,21 @@ export class TwitchIrc {
     })
 
     ws.on('error', (err) => {
-      this.setState('disconnected', err.message)
+      if (this.ws !== ws) return
+      // `close` always follows `error`; reconnect from there, keep the reason.
+      this.lastError = clip(err.message)
     })
 
     ws.on('close', () => {
+      if (this.ws !== ws) return
       this.ws = null
       this.joined.clear()
-      this.setState('disconnected')
-      this.scheduleReconnect()
+      if (this.stopped) {
+        this.setState('disconnected')
+        return
+      }
+      this.scheduleReconnect(this.lastError)
+      this.lastError = undefined
     })
   }
 
@@ -89,10 +113,13 @@ export class TwitchIrc {
     this.handlers.onLine(msg, raw)
   }
 
-  private scheduleReconnect(): void {
-    if (this.stopped || this.reconnectTimer) return
+  private scheduleReconnect(reason?: string): void {
+    if (this.stopped || this.reconnectTimer || this.ws) return
+    const delay = backoffDelay(this.attempts, { baseMs: BASE_BACKOFF, maxMs: MAX_BACKOFF })
     this.attempts += 1
-    const delay = Math.min(MAX_BACKOFF, 1000 * 2 ** Math.min(this.attempts - 1, 5))
+    const seconds = retrySeconds(delay)
+    const suffix = reason ? ` · ${reason}` : ''
+    this.setState('connecting', `переподключение через ${seconds} с${suffix}`)
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null
       if (!this.stopped) this.open()
@@ -101,9 +128,10 @@ export class TwitchIrc {
 
   private hardReconnect(): void {
     this.joined.clear()
-    if (this.ws) {
-      const ws = this.ws
-      this.ws = null
+    this.attempts = 0
+    const ws = this.ws
+    this.ws = null
+    if (ws) {
       try {
         ws.terminate()
       } catch {
@@ -113,9 +141,16 @@ export class TwitchIrc {
     this.scheduleReconnect()
   }
 
+  private clearReconnectTimer(): void {
+    if (!this.reconnectTimer) return
+    clearTimeout(this.reconnectTimer)
+    this.reconnectTimer = null
+  }
+
   private setState(state: IrcState, detail?: string): void {
-    if (this.state === state && !detail) return
+    if (this.state === state && this.lastDetail === detail) return
     this.state = state
+    this.lastDetail = detail
     this.handlers.onState(state, detail)
   }
 
@@ -149,17 +184,16 @@ export class TwitchIrc {
     }
   }
 
+  /** Stops the connection and every pending retry. */
   close(): void {
     this.stopped = true
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer)
-      this.reconnectTimer = null
-    }
+    this.clearReconnectTimer()
     this.desired.clear()
     this.joined.clear()
-    if (this.ws) {
-      const ws = this.ws
-      this.ws = null
+    const ws = this.ws
+    // Null first: the socket's `close` handler sees a stale socket and does nothing.
+    this.ws = null
+    if (ws) {
       try {
         ws.close()
       } catch {

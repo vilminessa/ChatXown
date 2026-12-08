@@ -1,11 +1,19 @@
 import type { ChatEvent, ClearPayload, SourceConfig } from '../../../shared/types'
+import { backoffDelay, retrySeconds, type BackoffOptions } from '../backoff'
 import { mapYouTubeAction, mapYouTubeClear } from './map'
 import { resolveYouTubeTarget, type LiveTarget } from './resolve'
 import { getInnertube } from './runtime'
 
-const OFFLINE_RETRY = 45_000
-const ERROR_RETRY = 30_000
-const RESTART_DELAY = 5_000
+type RetryKind = 'offline' | 'error' | 'restart'
+
+const RETRY: Record<RetryKind, BackoffOptions> = {
+  // Waiting for the next live is normal: poll slowly, but keep backing off.
+  offline: { baseMs: 30_000, maxMs: 120_000 },
+  // Real failures recover sooner, capped so we do not hammer YouTube.
+  error: { baseMs: 5_000, maxMs: 60_000 },
+  // The stream just ended: look for the next one quickly.
+  restart: { baseMs: 5_000, maxMs: 30_000 }
+}
 
 export type YouTubeChatState = 'connecting' | 'connected' | 'offline' | 'error'
 
@@ -35,6 +43,7 @@ export class YouTubeChat {
   private chat: any = null
   private wake: (() => void) | null = null
   private finishCurrent: (() => void) | null = null
+  private retries: Record<RetryKind, number> = { offline: 0, error: 0, restart: 0 }
 
   constructor(
     private source: SourceConfig,
@@ -72,6 +81,7 @@ export class YouTubeChat {
     }
   }
 
+  /** Cancellable sleep: `stop()` clears the timer through `wake`. */
   private sleep(ms: number): Promise<void> {
     if (this.stopped) return Promise.resolve()
     return new Promise((resolve) => {
@@ -87,6 +97,20 @@ export class YouTubeChat {
     })
   }
 
+  /**
+   * Computes the next delay for `kind`, advances that ladder and returns a
+   * short label. Callers show it in the status before sleeping.
+   */
+  private retry(kind: RetryKind): { delay: number; label: string } {
+    const delay = backoffDelay(this.retries[kind], RETRY[kind])
+    this.retries[kind] += 1
+    return { delay, label: `${retrySeconds(delay)} с` }
+  }
+
+  private resetRetries(): void {
+    this.retries = { offline: 0, error: 0, restart: 0 }
+  }
+
   private async loop(): Promise<void> {
     while (!this.stopped) {
       this.handlers.onStatus('connecting', 'ищем эфир…')
@@ -96,20 +120,27 @@ export class YouTubeChat {
         target = await resolveYouTubeTarget(this.source.channel)
       } catch (error) {
         if (this.stopped) return
-        this.handlers.onStatus('error', errorText(error))
-        await this.sleep(ERROR_RETRY)
+        const { delay, label } = this.retry('error')
+        this.handlers.onStatus('error', `${errorText(error)} · повтор через ${label}`)
+        await this.sleep(delay)
         continue
       }
       if (this.stopped) return
 
       if (target.kind === 'offline') {
+        const { delay, label } = this.retry('offline')
         this.handlers.onStatus(
           'offline',
-          target.channelTitle ? `${target.channelTitle}: не в эфире` : 'канал не в эфире'
+          `${
+            target.channelTitle ? `${target.channelTitle}: не в эфире` : 'канал не в эфире'
+          } · проверка через ${label}`
         )
-        await this.sleep(OFFLINE_RETRY)
+        await this.sleep(delay)
         continue
       }
+
+      // We found a live stream: the offline ladder has done its job.
+      this.retries.offline = 0
 
       this.handlers.onStatus(
         'connecting',
@@ -120,14 +151,16 @@ export class YouTubeChat {
         await this.runChat(target)
       } catch (error) {
         if (this.stopped) return
-        this.handlers.onStatus('error', errorText(error))
-        await this.sleep(ERROR_RETRY)
+        const { delay, label } = this.retry('error')
+        this.handlers.onStatus('error', `${errorText(error)} · повтор через ${label}`)
+        await this.sleep(delay)
         continue
       }
 
       if (!this.stopped) {
-        this.handlers.onStatus('connecting', 'эфир завершился, ищем следующий…')
-        await this.sleep(RESTART_DELAY)
+        const { delay, label } = this.retry('restart')
+        this.handlers.onStatus('connecting', `эфир завершился, ищем следующий… (${label})`)
+        await this.sleep(delay)
       }
     }
   }
@@ -140,13 +173,15 @@ export class YouTubeChat {
     if (this.stopped) return
 
     if (!info?.basic_info?.is_live) {
-      this.handlers.onStatus('offline', 'эфир уже закончился')
-      await this.sleep(OFFLINE_RETRY)
+      const { delay, label } = this.retry('offline')
+      this.handlers.onStatus('offline', `эфир уже закончился · проверка через ${label}`)
+      await this.sleep(delay)
       return
     }
     if (!info.livechat) {
-      this.handlers.onStatus('error', 'у эфира отключён чат')
-      await this.sleep(ERROR_RETRY)
+      const { delay, label } = this.retry('error')
+      this.handlers.onStatus('error', `у эфира отключён чат · повтор через ${label}`)
+      await this.sleep(delay)
       return
     }
 
@@ -162,9 +197,11 @@ export class YouTubeChat {
       ended = resolve
     })
     this.finishCurrent = ended
+    let chatError: string | null = null
 
     chat.on('start', () => {
       if (this.stopped) return
+      this.resetRetries()
       this.handlers.onStatus('connected', clip(title))
     })
 
@@ -190,7 +227,7 @@ export class YouTubeChat {
 
     chat.on('error', (error: unknown) => {
       if (this.stopped) return
-      this.handlers.onStatus('error', errorText(error))
+      chatError = errorText(error)
       ended()
     })
 
@@ -209,5 +246,6 @@ export class YouTubeChat {
     await done
     this.finishCurrent = null
     this.stopChat()
+    if (chatError) throw new Error(chatError)
   }
 }
