@@ -32,5 +32,15 @@ win:
       arch:
         - x64
 
+# Harden the packaged binary: no node mode, no inspect flags, app only from the
+# integrity-checked asar. Code signing still needs a certificate.
+electronFuses:
+  runAsNode: false
+  enableCookieEncryption: true
+  enableNodeOptionsEnvironmentVariable: false
+  enableNodeCliInspectArguments: false
+  enableEmbeddedAsarIntegrityValidation: true
+  onlyLoadAppFromAsar: true
+
 portable:
   artifactName: ${productName}-${version}-portable.${ext}

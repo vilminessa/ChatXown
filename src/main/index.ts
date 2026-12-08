@@ -151,7 +151,8 @@ function start(): void {
       action: overlayAction,
       interaction: interactionSnapshot,
       setChat: (rect) => store.patch({ overlay: { chat: rect } }),
-      setPoll: (enabled) => store.patch({ overlay: { pollCursor: enabled } })
+      setPoll: (enabled) => store.patch({ overlay: { pollCursor: enabled } }),
+      setDisplay: (displayId) => store.patch({ overlay: { displayId } })
     })
   }
 

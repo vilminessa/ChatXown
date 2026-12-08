@@ -8,6 +8,7 @@ import { resolve } from 'node:path'
 const tests = [
   { name: 'parser' },
   { name: 'chat' },
+  { name: 'moderation' },
   { name: 'store', alias: { electron: resolve('tests/stubs/electron.ts') } }
 ]
 

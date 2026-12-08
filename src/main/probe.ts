@@ -19,6 +19,8 @@ export interface ProbeDeps {
   interaction: () => { target: InteractiveState; ignoreMouse: boolean; focusable: boolean; visible: boolean; polling: boolean }
   /** Turn the main-side cursor watcher on/off so assertions stay deterministic. */
   setPoll: (enabled: boolean) => void
+  /** Select the overlay display (null = primary); unknown ids must fall back. */
+  setDisplay: (displayId: number | null) => void
 }
 
 interface UiState {
@@ -54,10 +56,12 @@ export function runUiProbe(deps: ProbeDeps): void {
   const initial = deps.overlay()
   const initialChat = initial.chat
   const initialPoll = initial.pollCursor
+  const initialDisplay = initial.displayId ?? null
 
   const restore = (): void => {
     deps.setChat(initialChat)
     deps.setPoll(initialPoll)
+    deps.setDisplay(initialDisplay)
   }
 
   void (async () => {
@@ -191,6 +195,12 @@ export function runUiProbe(deps: ProbeDeps): void {
     // Deterministic starting layout: a chat area with real space around it.
     deps.setChat({ x: 640, y: 280, width: 720, height: 620 })
     await wait(500)
+
+    // An unknown display id must fall back to the primary monitor and be rewritten to null.
+    deps.setDisplay(999999)
+    await wait(600)
+    log(`[probe] bogus display -> ${JSON.stringify(deps.overlay())}`)
+
     state = await uiState()
     await hoverAt(...centre(state.rect), 500)
     state = await uiState()
@@ -359,6 +369,14 @@ export function runUiProbe(deps: ProbeDeps): void {
     deps.action('show')
     await wait(1200)
     logInteraction('polling with fullscreen chat')
+
+    // Security: the renderer must not navigate the overlay to a foreign page
+    // (the preload bridge would stay active there). will-navigate blocks it.
+    const urlBefore = deps.win.webContents.getURL()
+    await js(`location.href = 'https://example.com/'`)
+    await wait(800)
+    const urlAfter = deps.win.webContents.getURL()
+    log(`[probe] navigation blocked -> ${urlAfter === urlBefore} url=${urlAfter}`)
 
     restore()
     await wait(400)

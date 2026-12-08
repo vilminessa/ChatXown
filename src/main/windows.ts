@@ -1,4 +1,4 @@
-import { BrowserWindow, screen } from 'electron'
+import { app, BrowserWindow, screen } from 'electron'
 import type { Display } from 'electron'
 import { join } from 'node:path'
 import { IPC } from '../shared/ipc'
@@ -264,7 +264,9 @@ export function createOverlay(): BrowserWindow {
       sandbox: true,
       nodeIntegration: false,
       backgroundThrottling: false,
-      spellcheck: false
+      spellcheck: false,
+      // The packaged overlay is not a debugging surface; dev keeps the inspector.
+      devTools: !app.isPackaged
     }
   })
 
