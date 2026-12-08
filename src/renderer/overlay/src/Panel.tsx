@@ -173,8 +173,8 @@ export function Panel({ config, statuses, auth, patch, onClose, notify }: PanelP
           {auth?.loggedIn ? (
             <>
               <p className="muted small">
-                Вход выполнен. При наведении на сообщение появляются кнопки удаления, таймаута и бана
-                (когда курсор захватывает оверлей).
+                Вход выполнен. При наведении на сообщение появляются кнопки удаления, таймаута, бана и
+                разбана (когда курсор захватывает оверлей).
               </p>
               <div className="chips">
                 {scopeChips.length > 0 ? (
