@@ -1,5 +1,13 @@
 import { safeStorage } from 'electron'
-import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync
+} from 'node:fs'
 import { dirname } from 'node:path'
 import type { AuthStatus, DeviceFlowStart, DevicePollResult } from '../../shared/types'
 
@@ -46,6 +54,7 @@ export class TwitchAuth {
   private refreshing: Promise<void> | null = null
   /** Bumped on logout so an in-flight refresh cannot resurrect the session. */
   private generation = 0
+  private warnedNoEncryption = false
 
   init(file: string): void {
     this.file = file
@@ -57,12 +66,23 @@ export class TwitchAuth {
 
   private load(): void {
     try {
-      if (!existsSync(this.file)) return
-      const raw = JSON.parse(readFileSync(this.file, 'utf8')) as { enc: boolean; data: string }
-      const json = raw.enc
-        ? safeStorage.decryptString(Buffer.from(raw.data, 'base64'))
-        : Buffer.from(raw.data, 'base64').toString('utf8')
-      this.tokens = JSON.parse(json) as TwitchTokens
+      if (!this.file || !existsSync(this.file)) return
+      const raw = JSON.parse(readFileSync(this.file, 'utf8')) as { enc?: unknown; data?: unknown }
+      if (!raw || typeof raw.data !== 'string') throw new Error('unexpected token file format')
+      const json =
+        raw.enc === true
+          ? safeStorage.decryptString(Buffer.from(raw.data, 'base64'))
+          : Buffer.from(raw.data, 'base64').toString('utf8')
+      if (raw.enc !== true) {
+        console.warn(
+          '[auth] token file is not encrypted (legacy format); it will be re-encrypted on the next save'
+        )
+      }
+      const parsed = JSON.parse(json) as TwitchTokens
+      if (!parsed || typeof parsed.accessToken !== 'string' || !parsed.accessToken) {
+        throw new Error('unexpected token payload')
+      }
+      this.tokens = parsed
     } catch (error) {
       console.warn('[auth] failed to load tokens', error)
       this.tokens = null
@@ -77,6 +97,28 @@ export class TwitchAuth {
     }
   }
 
+  /** True when the OS can encrypt secrets properly (not merely obfuscate them). */
+  private canEncrypt(): boolean {
+    if (!safeStorage.isEncryptionAvailable()) return false
+    if (process.platform === 'linux') {
+      try {
+        // `basic_text` is plain-text obfuscation, not encryption.
+        if (safeStorage.getSelectedStorageBackend() === 'basic_text') return false
+      } catch {
+        /* older Electron without the backend query: keep the default answer */
+      }
+    }
+    return true
+  }
+
+  private warnNoEncryption(): void {
+    if (this.warnedNoEncryption) return
+    this.warnedNoEncryption = true
+    console.warn(
+      '[auth] secure storage is unavailable: tokens stay in memory and will not be written to disk'
+    )
+  }
+
   private persist(): void {
     if (!this.file) return
     try {
@@ -84,18 +126,40 @@ export class TwitchAuth {
         this.removeFile()
         return
       }
-      const json = JSON.stringify(this.tokens)
-      const enc = safeStorage.isEncryptionAvailable()
-      mkdirSync(dirname(this.file), { recursive: true })
-      writeFileSync(
-        this.file,
-        JSON.stringify({
-          enc,
-          data: enc
-            ? safeStorage.encryptString(json).toString('base64')
-            : Buffer.from(json).toString('base64')
-        })
-      )
+      // Never fall back to base64 "encryption": without safeStorage the tokens
+      // simply live in memory for this session.
+      if (!this.canEncrypt()) {
+        this.warnNoEncryption()
+        return
+      }
+      const payload = JSON.stringify({
+        enc: true,
+        data: safeStorage.encryptString(JSON.stringify(this.tokens)).toString('base64')
+      })
+      const dir = dirname(this.file)
+      mkdirSync(dir, { recursive: true, mode: 0o700 })
+      if (process.platform !== 'win32') {
+        try {
+          chmodSync(dir, 0o700)
+        } catch {
+          /* best effort: the token file itself is still 0600 */
+        }
+      }
+      // Write to a temp file and rename so a crash never leaves a half-written
+      // auth.json behind, and so the file is never readable with loose modes.
+      const tmp = `${this.file}.${process.pid}.tmp`
+      try {
+        writeFileSync(tmp, payload, { mode: 0o600 })
+        if (process.platform !== 'win32') chmodSync(tmp, 0o600)
+        renameSync(tmp, this.file)
+      } catch (error) {
+        try {
+          unlinkSync(tmp)
+        } catch {
+          /* the temp file may not have been created */
+        }
+        throw error
+      }
     } catch (error) {
       console.warn('[auth] failed to persist tokens', error)
     }
