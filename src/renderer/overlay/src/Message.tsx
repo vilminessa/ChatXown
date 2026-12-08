@@ -26,11 +26,12 @@ export function Message({
 }: MessageProps): React.JSX.Element {
   const isSystem = SYSTEM_KINDS.has(event.kind)
   const isAction = event.kind === 'action'
-  const [armed, setArmed] = useState(false)
+  /** Which destructive action waits for a second click. */
+  const [armed, setArmed] = useState<ModAction | null>(null)
 
   useEffect(() => {
     if (!armed) return
-    const timer = setTimeout(() => setArmed(false), 3000)
+    const timer = setTimeout(() => setArmed(null), 3000)
     return () => clearTimeout(timer)
   }, [armed])
 
@@ -47,8 +48,14 @@ export function Message({
     event.author.userId !== selfUserId
 
   const act = (action: ModAction): void => {
-    setArmed(false)
+    setArmed(null)
     onModerate?.(event, action)
+  }
+
+  /** First click arms, second click within 3 s performs the action. */
+  const confirm = (action: ModAction): void => {
+    if (armed === action) act(action)
+    else setArmed(action)
   }
 
   return (
@@ -126,11 +133,18 @@ export function Message({
             10м
           </button>
           <button
-            className={`mod-btn mod-btn-ban ${armed ? 'armed' : ''}`}
-            title={armed ? 'Нажмите ещё раз, чтобы забанить' : 'Забанить навсегда'}
-            onClick={() => (armed ? act('ban') : setArmed(true))}
+            className={`mod-btn mod-btn-ban ${armed === 'ban' ? 'armed' : ''}`}
+            title={armed === 'ban' ? 'Нажмите ещё раз, чтобы забанить' : 'Забанить навсегда'}
+            onClick={() => confirm('ban')}
           >
-            {armed ? 'Точно?' : 'Бан'}
+            {armed === 'ban' ? 'Точно?' : 'Бан'}
+          </button>
+          <button
+            className={`mod-btn ${armed === 'unban' ? 'mod-btn-ban armed' : ''}`}
+            title={armed === 'unban' ? 'Нажмите ещё раз, чтобы разбанить' : 'Разбанить пользователя'}
+            onClick={() => confirm('unban')}
+          >
+            {armed === 'unban' ? 'Точно?' : 'Разбан'}
           </button>
         </span>
       )}

@@ -5,6 +5,7 @@ import type { AuthStatus, DeviceFlowStart, DevicePollResult } from '../../shared
 
 const OAUTH = 'https://id.twitch.tv/oauth2'
 
+/** Scopes the device flow asks for and that the account panel displays. */
 export const AUTH_SCOPES = [
   'moderator:manage:banned_users',
   'moderator:manage:chat_messages'
@@ -33,15 +34,23 @@ interface ValidateResponse {
   expires_in: number
 }
 
+type ValidateResult =
+  | { state: 'valid'; info: ValidateResponse }
+  | { state: 'invalid' }
+  | { state: 'unreachable' }
+
 export class TwitchAuth {
   private tokens: TwitchTokens | null = null
   private pending: PendingDevice | null = null
   private file = ''
+  private refreshing: Promise<void> | null = null
+  /** Bumped on logout so an in-flight refresh cannot resurrect the session. */
+  private generation = 0
 
   init(file: string): void {
     this.file = file
     this.load()
-    if (this.tokens) void this.refreshIfExpiring()
+    if (this.tokens) void this.validateOnStartup()
   }
 
   /* ------------------------------- persistence ------------------------------ */
@@ -60,11 +69,19 @@ export class TwitchAuth {
     }
   }
 
+  private removeFile(): void {
+    try {
+      if (this.file && existsSync(this.file)) unlinkSync(this.file)
+    } catch (error) {
+      console.warn('[auth] failed to remove tokens', error)
+    }
+  }
+
   private persist(): void {
     if (!this.file) return
     try {
       if (!this.tokens) {
-        if (existsSync(this.file)) unlinkSync(this.file)
+        this.removeFile()
         return
       }
       const json = JSON.stringify(this.tokens)
@@ -178,29 +195,73 @@ export class TwitchAuth {
   private async acceptTokens(clientId: string, json: Record<string, any>): Promise<void> {
     const accessToken = String(json.access_token ?? '')
     if (!accessToken) throw new Error('Twitch не вернул access_token')
+    const generation = this.generation
     const info = await this.validate(accessToken)
+    // The user logged out (or started another login) while we were validating.
+    if (generation !== this.generation) return
     this.tokens = {
       accessToken,
       refreshToken: String(json.refresh_token ?? ''),
       expiresAt: Date.now() + (Number(json.expires_in) || 3600) * 1000,
-      scopes: info?.scopes ?? AUTH_SCOPES,
-      login: info?.login ?? '',
-      userId: info?.user_id ?? '',
+      scopes: info.state === 'valid' ? info.info.scopes : AUTH_SCOPES,
+      login: info.state === 'valid' ? info.info.login : '',
+      userId: info.state === 'valid' ? info.info.user_id : '',
       clientId
     }
     this.persist()
   }
 
-  private async validate(accessToken: string): Promise<ValidateResponse | null> {
+  private async validate(accessToken: string): Promise<ValidateResult> {
     try {
       const res = await fetch(`${OAUTH}/validate`, {
         headers: { Authorization: `OAuth ${accessToken}` }
       })
-      if (!res.ok) return null
-      return (await res.json()) as ValidateResponse
+      // 401 means the token is really dead; anything else (5xx, 429) is not our call to make.
+      if (res.status === 401) return { state: 'invalid' }
+      if (!res.ok) return { state: 'unreachable' }
+      return { state: 'valid', info: (await res.json()) as ValidateResponse }
     } catch {
-      return null
+      return { state: 'unreachable' }
     }
+  }
+
+  /** Startup check: refresh metadata, renew an expiring token, drop a dead session. */
+  private async validateOnStartup(): Promise<void> {
+    const generation = this.generation
+    const tokens = this.tokens
+    if (!tokens) return
+    const result = await this.validate(tokens.accessToken)
+    if (generation !== this.generation || !this.tokens) return
+
+    if (result.state === 'valid') {
+      this.tokens = {
+        ...this.tokens,
+        login: result.info.login || this.tokens.login,
+        userId: result.info.user_id || this.tokens.userId,
+        scopes: Array.isArray(result.info.scopes) ? result.info.scopes : this.tokens.scopes,
+        expiresAt: Date.now() + (Number(result.info.expires_in) || 3600) * 1000
+      }
+      this.persist()
+      await this.refreshIfExpiring()
+      return
+    }
+
+    if (result.state === 'invalid') {
+      if (!this.tokens.refreshToken) {
+        this.invalidate()
+        return
+      }
+      try {
+        // refresh() itself clears the session when Twitch rejects the grant.
+        await this.refresh()
+      } catch {
+        /* network trouble: keep the saved session and retry on the next API call */
+      }
+      return
+    }
+
+    // Twitch unreachable at startup: keep the session, only renew if locally expired.
+    await this.refreshIfExpiring()
   }
 
   private async refreshIfExpiring(): Promise<void> {
@@ -213,9 +274,21 @@ export class TwitchAuth {
     }
   }
 
-  private async refresh(): Promise<void> {
+  /** Renews the access token. Concurrent callers share one request. */
+  refresh(): Promise<void> {
+    if (this.refreshing) return this.refreshing
+    const promise = this.doRefresh().finally(() => {
+      // A logout/new login may have replaced the shared promise in the meantime.
+      if (this.refreshing === promise) this.refreshing = null
+    })
+    this.refreshing = promise
+    return promise
+  }
+
+  private async doRefresh(): Promise<void> {
     const tokens = this.tokens
     if (!tokens?.refreshToken) throw new Error('Нет refresh token')
+    const generation = this.generation
     const body = new URLSearchParams({
       grant_type: 'refresh_token',
       refresh_token: tokens.refreshToken,
@@ -226,15 +299,24 @@ export class TwitchAuth {
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: body.toString()
     })
+    // Logged out (or re-logged-in) while the request was in flight: drop the result.
+    if (generation !== this.generation || this.tokens !== tokens) return
+
     if (!res.ok) {
-      this.tokens = null
-      this.persist()
-      throw new Error('Сессия Twitch истекла, войдите заново')
+      if (res.status === 400 || res.status === 401 || res.status === 403) {
+        this.invalidate()
+        throw new Error('Сессия Twitch истекла, войдите заново')
+      }
+      throw new Error('Twitch временно недоступен, попробуйте позже')
     }
+
     const json = (await res.json()) as Record<string, any>
+    if (generation !== this.generation || this.tokens !== tokens) return
+    const accessToken = String(json.access_token ?? '')
+    if (!accessToken) throw new Error('Twitch не вернул access_token')
     this.tokens = {
       ...tokens,
-      accessToken: String(json.access_token),
+      accessToken,
       refreshToken: String(json.refresh_token ?? tokens.refreshToken),
       expiresAt: Date.now() + (Number(json.expires_in) || 3600) * 1000
     }
@@ -253,14 +335,19 @@ export class TwitchAuth {
     return this.tokens?.accessToken ?? null
   }
 
+  /** Drops the session (e.g. Twitch rejected the token) and removes it from disk. */
   invalidate(): void {
+    this.generation += 1
     this.tokens = null
     this.persist()
   }
 
+  /** Full logout: clears memory, the pending device flow and auth.json. */
   logout(): void {
+    this.generation += 1
     this.tokens = null
     this.pending = null
+    this.refreshing = null
     this.persist()
   }
 }
