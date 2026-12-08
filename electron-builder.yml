@@ -18,6 +18,9 @@ extraResources:
   # Self-contained ESM bundle loaded by src/main/chat/youtube/runtime.ts
   - from: out/youtube.mjs
     to: youtube.mjs
+  # SHA-256 manifest verified by runtime.ts before the bundle is imported
+  - from: out/youtube.mjs.sha256
+    to: youtube.mjs.sha256
   # Tray / window icons read from process.resourcesPath/resources
   - from: resources
     to: resources
