@@ -1,9 +1,10 @@
-import { app, BrowserWindow, screen, shell } from 'electron'
+import { app, BrowserWindow, screen, session, shell } from 'electron'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { initEmoteCache } from './chat/emotes'
 import { ChatManager } from './chat/manager'
 import { registerHotkeys, unregisterHotkeys } from './hotkeys'
-import { registerIpc } from './ipc'
+import { isAllowedExternalUrl, registerIpc } from './ipc'
 import { IPC } from '../shared/ipc'
 import type { AppConfig } from '../shared/types'
 import { runUiProbe } from './probe'
@@ -32,6 +33,21 @@ if (!singleInstance) {
 let manager: ChatManager | null = null
 let lastSourcesSignature = ''
 
+/**
+ * The only place the overlay may navigate to: the dev server when it is running,
+ * otherwise the packaged renderer bundle. Anything else would keep the preload
+ * bridge alive on a foreign page.
+ */
+const RENDERER_BASE_URL = (() => {
+  const dev = process.env['ELECTRON_RENDERER_URL']
+  const base = dev ?? pathToFileURL(join(__dirname, '../renderer')).href
+  return `${base.replace(/\/+$/, '')}/`
+})()
+
+function isAllowedNavigation(url: string): boolean {
+  return url.startsWith(RENDERER_BASE_URL)
+}
+
 function broadcast(channel: string, payload?: unknown): void {
   for (const win of BrowserWindow.getAllWindows()) {
     if (!win.isDestroyed()) win.webContents.send(channel, payload)
@@ -39,6 +55,10 @@ function broadcast(channel: string, payload?: unknown): void {
 }
 
 function start(): void {
+  // The overlay is a local UI and needs no web permissions: deny every request and check.
+  session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
+  session.defaultSession.setPermissionCheckHandler(() => false)
+
   store.init()
   initEmoteCache(join(app.getPath('userData'), 'emotes-cache.json'))
   auth.init(join(app.getPath('userData'), 'auth.json'))
@@ -188,8 +208,26 @@ app.on('web-contents-created', (_event, contents) => {
       console.log(`[renderer:${details.level}] ${details.message}`)
     })
   }
+
+  // Keep the preload bridge off foreign pages: only the app's own renderer may load.
+  contents.on('will-navigate', (event) => {
+    if (isAllowedNavigation(event.url)) return
+    if (process.env['CHATXOWN_DEBUG']) console.log(`[security] blocked navigation: ${event.url}`)
+    event.preventDefault()
+  })
+
+  // Subframes are never part of the overlay; block every non-main-frame navigation.
+  contents.on('will-frame-navigate', (event) => {
+    if (event.isMainFrame && isAllowedNavigation(event.url)) return
+    if (process.env['CHATXOWN_DEBUG']) {
+      console.log(`[security] blocked frame navigation (main=${event.isMainFrame}): ${event.url}`)
+    }
+    event.preventDefault()
+  })
+
   contents.setWindowOpenHandler(({ url }) => {
-    if (/^https?:\/\//i.test(url)) void shell.openExternal(url)
+    // Never create new windows; only allowlisted Twitch https links go to the browser.
+    if (isAllowedExternalUrl(url)) void shell.openExternal(url)
     return { action: 'deny' }
   })
 })
