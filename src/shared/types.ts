@@ -58,6 +58,20 @@ export interface OverlayConfig {
    * fallback when Electron's forwarded mouse events stop reaching the renderer.
    */
   pollCursor: boolean
+  /**
+   * Display the overlay window covers, as Electron's `Display.id`.
+   * `null`/undefined means the primary display; a selection that no longer exists
+   * falls back to it as well.
+   */
+  displayId?: number | null
+}
+
+/** A monitor the overlay can be moved to; built by the main process from `screen`. */
+export interface DisplayInfo {
+  id: number
+  width: number
+  height: number
+  primary: boolean
 }
 
 export interface AppConfig {
@@ -68,6 +82,11 @@ export interface AppConfig {
   twitch: {
     clientId: string
   }
+  /**
+   * Runtime-only monitor list attached by the main process, never persisted:
+   * `sanitizeConfig` drops it and the config file never contains it.
+   */
+  displays?: DisplayInfo[]
 }
 
 /** Renderer asks main to capture mouse (and optionally keyboard focus) for a UI zone. */

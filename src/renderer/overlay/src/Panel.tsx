@@ -498,6 +498,25 @@ export function Panel({ config, statuses, auth, patch, onClose, notify }: PanelP
           <div className="card-head">
             <h2>Оверлей и горячие клавиши</h2>
           </div>
+          <div className="grid">
+            <label className="field">
+              <span>Оверлей на мониторе</span>
+              <select
+                value={config.overlay.displayId ?? ''}
+                onChange={(event) => {
+                  const value = event.target.value
+                  patch({ overlay: { displayId: value === '' ? null : Number(value) } })
+                }}
+              >
+                <option value="">Основной дисплей</option>
+                {(config.displays ?? []).map((display, index) => (
+                  <option key={display.id} value={display.id}>
+                    {`Монитор ${index + 1} — ${display.width}×${display.height}`}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
           <div className="field toggles">
             <label className="check">
               <input
@@ -525,7 +544,7 @@ export function Panel({ config, statuses, auth, patch, onClose, notify }: PanelP
             </label>
           </div>
           <p className="muted small">
-            Окно оверлея занимает весь экран основного дисплея, чат — область внутри него. Область
+            Окно оверлея занимает весь экран выбранного дисплея, чат — область внутри него. Область
             перетаскивается за шапку, меняется за края и углы, кнопки <kbd>⌜ ⌝ ⌞ ⌟</kbd> прижимают её к
             углу, <kbd>▣</kbd> растягивает на весь экран. Тулбар внутри области чата (слева внизу),
             появляется при наведении: курсор над кнопками остаётся внутри области, поэтому они не

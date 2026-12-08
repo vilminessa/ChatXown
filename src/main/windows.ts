@@ -1,7 +1,8 @@
 import { BrowserWindow, screen } from 'electron'
+import type { Display } from 'electron'
 import { join } from 'node:path'
 import { IPC } from '../shared/ipc'
-import type { InteractiveState, OverlayAction, ScreenRect } from '../shared/types'
+import type { DisplayInfo, InteractiveState, OverlayAction, ScreenRect } from '../shared/types'
 import { store } from './store'
 
 let overlay: BrowserWindow | null = null
@@ -34,9 +35,35 @@ function loadRenderer(win: BrowserWindow): void {
   }
 }
 
-/** Work area of the primary display — the overlay window always covers it. */
+/** Display the overlay should cover; the primary one when nothing (valid) is selected. */
+function selectedDisplay(): Display {
+  const id = store.get().overlay.displayId
+  if (id === null || id === undefined) return screen.getPrimaryDisplay()
+  return screen.getAllDisplays().find((display) => display.id === id) ?? screen.getPrimaryDisplay()
+}
+
+/** Work area of the selected display — the overlay window always covers it. */
 function workArea(): { x: number; y: number; width: number; height: number } {
-  return screen.getPrimaryDisplay().workArea
+  return selectedDisplay().workArea
+}
+
+/** Monitors for the settings selector, primary first so the numbering stays stable. */
+export function listDisplays(): DisplayInfo[] {
+  const primary = screen.getPrimaryDisplay()
+  return screen
+    .getAllDisplays()
+    .slice()
+    .sort((a, b) => {
+      if (a.id === primary.id) return -1
+      if (b.id === primary.id) return 1
+      return a.bounds.x - b.bounds.x || a.bounds.y - b.bounds.y
+    })
+    .map((display) => ({
+      id: display.id,
+      width: Math.round(display.size.width),
+      height: Math.round(display.size.height),
+      primary: display.id === primary.id
+    }))
 }
 
 export function getOverlay(): BrowserWindow | null {
@@ -247,18 +274,43 @@ export function createOverlay(): BrowserWindow {
   return overlay
 }
 
-/** Reposition the fullscreen window when displays or scaling change. */
-export function bindToDisplay(): void {
+/**
+ * Reposition the fullscreen window when displays or scaling change.
+ * `fallback` also resets a selection whose display is gone: the overlay goes back
+ * to the primary display and the config remembers that.
+ */
+export function bindToDisplay(options: { fallback?: boolean } = {}): void {
   if (!overlay || overlay.isDestroyed()) return
-  const area = workArea()
-  overlay.setBounds(area)
+  const configured = store.get().overlay.displayId ?? null
+  const display = selectedDisplay()
+  if (options.fallback && configured !== null && display.id !== configured) {
+    store.patch({ overlay: { displayId: null } })
+  }
+  const area = display.workArea
+  const bounds = overlay.getBounds()
+  if (
+    bounds.x !== area.x ||
+    bounds.y !== area.y ||
+    bounds.width !== area.width ||
+    bounds.height !== area.height
+  ) {
+    overlay.setBounds(area)
+  }
   overlay.setAlwaysOnTop(true, 'screen-saver')
   applyInteractive(lastInteractive, { force: true })
+}
+
+/** Screen event handler: refresh the monitor list and re-bind the overlay. */
+export function syncDisplays(): void {
+  store.setDisplays(listDisplays())
+  bindToDisplay({ fallback: true })
 }
 
 export function applyOverlayConfig(): void {
   if (!overlay || overlay.isDestroyed()) return
   const config = store.get()
+  // Also covers a display selection that went stale between screen events.
+  bindToDisplay({ fallback: true })
   overlay.setAlwaysOnTop(true, 'screen-saver')
   syncCursorPoll()
   if (config.overlay.visible) {

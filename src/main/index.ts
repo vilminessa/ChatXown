@@ -12,13 +12,13 @@ import { createTray, destroyTray, refreshTray } from './tray'
 import { auth } from './twitch/auth'
 import {
   applyOverlayConfig,
-  bindToDisplay,
   createOverlay,
   getOverlay,
   interactionSnapshot,
   markQuitting,
   overlayAction,
   setInteractive,
+  syncDisplays,
   toggleClickThrough,
   toggleOverlayVisible,
   togglePanel
@@ -44,6 +44,8 @@ function start(): void {
   auth.init(join(app.getPath('userData'), 'auth.json'))
 
   createOverlay()
+  // Bind to the saved monitor (falling back to the primary one) and publish the list.
+  syncDisplays()
 
   manager = new ChatManager({
     onEvent: (event) => {
@@ -78,10 +80,12 @@ function start(): void {
       manager?.setSources(next.sources)
     }
     applyOverlayConfig()
-    broadcast(IPC.configChanged, next)
-    if (next.overlay.clickThrough !== lastClickThrough) {
-      lastClickThrough = next.overlay.clickThrough
-      broadcast(IPC.overlayCapture, { clickThrough: next.overlay.clickThrough })
+    // Rebinding may have reset a display selection that no longer exists; report the final state.
+    const current = store.get()
+    broadcast(IPC.configChanged, current)
+    if (current.overlay.clickThrough !== lastClickThrough) {
+      lastClickThrough = current.overlay.clickThrough
+      broadcast(IPC.overlayCapture, { clickThrough: current.overlay.clickThrough })
     }
     refreshTray()
   })
@@ -96,9 +100,14 @@ function start(): void {
   createTray()
   registerHotkeys({ toggleClickThrough, toggleVisible: toggleOverlayVisible, togglePanel })
 
-  screen.on('display-added', bindToDisplay)
-  screen.on('display-removed', bindToDisplay)
-  screen.on('display-metrics-changed', bindToDisplay)
+  const onDisplaysChanged = (): void => {
+    syncDisplays()
+    // The selection may have fallen back; refresh the selector in the settings panel.
+    broadcast(IPC.configChanged, store.get())
+  }
+  screen.on('display-added', onDisplaysChanged)
+  screen.on('display-removed', onDisplaysChanged)
+  screen.on('display-metrics-changed', onDisplaysChanged)
 
   if (process.env['CHATXOWN_DEMO']) {
     void import('./demo').then(({ startDemo }) =>
