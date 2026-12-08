@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path'
 import type {
   AppConfig,
   AppearanceConfig,
+  DisplayInfo,
   EmoteProviders,
   Platform,
   ScreenRect,
@@ -32,7 +33,7 @@ export function defaultConfig(): AppConfig {
     version: 2,
     sources: [makeSource('twitch', 'vilminessa_', 0)],
     appearance: { ...DEFAULT_APPEARANCE },
-    overlay: { clickThrough: true, visible: true, chat: null, pollCursor: false },
+    overlay: { clickThrough: true, visible: true, chat: null, pollCursor: false, displayId: null },
     twitch: { clientId: '' }
   }
 }
@@ -147,10 +148,19 @@ export function sanitizeConfig(raw: any): AppConfig {
       clickThrough: legacy ? true : raw.overlay?.clickThrough !== false,
       visible: raw.overlay?.visible !== false,
       chat: normalizeChat(raw.overlay),
-      pollCursor: raw.overlay?.pollCursor === true
+      pollCursor: raw.overlay?.pollCursor === true,
+      displayId: normalizeDisplayId(raw.overlay?.displayId)
     },
     twitch: { clientId: String(raw.twitch?.clientId ?? '') }
   }
+}
+
+/** A display id is a non-negative integer; anything else means the primary display. */
+function normalizeDisplayId(value: unknown): number | null {
+  if (typeof value !== 'number' && typeof value !== 'string') return null
+  if (value === '') return null
+  const id = Number(value)
+  return Number.isInteger(id) && id >= 0 ? id : null
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -173,6 +183,8 @@ function mergeDeep<T>(base: T, patch: unknown): T {
 
 export class ConfigStore extends EventEmitter {
   private data: AppConfig = defaultConfig()
+  /** Monitors seen by the main process; attached to every config handed out, never saved. */
+  private displays: DisplayInfo[] = []
   private file = ''
   private saveTimer: NodeJS.Timeout | null = null
 
@@ -192,14 +204,20 @@ export class ConfigStore extends EventEmitter {
   }
 
   get(): AppConfig {
-    return this.data
+    return this.displays.length > 0 ? { ...this.data, displays: this.displays } : this.data
+  }
+
+  /** Remember the current monitor list; the next `get` hands it to the renderer. */
+  setDisplays(displays: DisplayInfo[]): void {
+    this.displays = displays
   }
 
   set(next: AppConfig): AppConfig {
     this.data = sanitizeConfig(next)
-    this.emit('change', this.data)
+    const config = this.get()
+    this.emit('change', config)
     this.scheduleWrite()
-    return this.data
+    return config
   }
 
   patch(patch: unknown): AppConfig {
