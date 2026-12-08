@@ -167,13 +167,16 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-function mergeDeep<T>(base: T, patch: unknown): T {
+/** Keys that can rewrite an object's prototype chain during a deep merge. */
+const UNSAFE_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype'])
+
+export function mergeDeep<T>(base: T, patch: unknown): T {
   if (!isPlainObject(base) || !isPlainObject(patch)) {
     return (patch === undefined ? base : (patch as T))
   }
   const out: Record<string, unknown> = { ...base }
   for (const [key, value] of Object.entries(patch)) {
-    if (value === undefined) continue
+    if (value === undefined || UNSAFE_KEYS.has(key)) continue
     out[key] = isPlainObject(out[key]) && isPlainObject(value)
       ? mergeDeep(out[key], value)
       : value
@@ -221,6 +224,8 @@ export class ConfigStore extends EventEmitter {
   }
 
   patch(patch: unknown): AppConfig {
+    // A non-object patch would replace the whole config (and then sanitize to defaults).
+    if (!isPlainObject(patch)) return this.get()
     return this.set(mergeDeep(this.data, patch))
   }
 

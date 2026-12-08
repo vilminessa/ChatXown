@@ -2,6 +2,7 @@ import { BrowserWindow, screen } from 'electron'
 import type { Display } from 'electron'
 import { join } from 'node:path'
 import { IPC } from '../shared/ipc'
+import { MIN_CHAT } from '../shared/layout'
 import type { DisplayInfo, InteractiveState, OverlayAction, ScreenRect } from '../shared/types'
 import { store } from './store'
 
@@ -45,6 +46,32 @@ function selectedDisplay(): Display {
 /** Work area of the selected display — the overlay window always covers it. */
 function workArea(): { x: number; y: number; width: number; height: number } {
   return selectedDisplay().workArea
+}
+
+/** Rounded integer inside [min, max]; non-finite input falls back to the smallest valid value. */
+function clampInt(value: unknown, min: number, max: number): number {
+  const n = Number(value)
+  if (!Number.isFinite(n)) return Math.min(min, Math.max(0, max))
+  return Math.min(Math.max(Math.round(n), min), Math.max(0, max))
+}
+
+/**
+ * Clamp a renderer-supplied chat rect (window-local DIP) to the work area of the
+ * selected display. NaN/Infinity and negative sizes fall back to the minimum chat
+ * size, so a hostile rect can never cover the whole screen and swallow every click.
+ */
+export function clampChatRect(rect: ScreenRect): ScreenRect {
+  const area = workArea()
+  const maxWidth = Math.max(0, Math.floor(area.width))
+  const maxHeight = Math.max(0, Math.floor(area.height))
+  const width = clampInt(rect.width, MIN_CHAT.width, maxWidth)
+  const height = clampInt(rect.height, MIN_CHAT.height, maxHeight)
+  return {
+    x: clampInt(rect.x, 0, maxWidth - width),
+    y: clampInt(rect.y, 0, maxHeight - height),
+    width,
+    height
+  }
 }
 
 /** Monitors for the settings selector, primary first so the numbering stays stable. */

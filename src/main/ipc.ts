@@ -20,6 +20,7 @@ import { handleIpc, onIpc } from './ipc-guard'
 import { makeSource, parseSourceInput, store } from './store'
 import { auth } from './twitch/auth'
 import { performModeration } from './twitch/moderation'
+import { clampChatRect } from './windows'
 
 export interface IpcDeps {
   getStatuses: () => SourceStatus[]
@@ -35,7 +36,7 @@ const MAX_SOURCES = 24
  * (www.twitch.tv/activate, returned by the device flow) and the app console
  * link (dev.twitch.tv/console/apps). Only https is ever handed to the OS.
  */
-function isAllowedExternalUrl(value: unknown): value is string {
+export function isAllowedExternalUrl(value: unknown): value is string {
   if (typeof value !== 'string' || value.length > 2048) return false
   let url: URL
   try {
@@ -200,8 +201,12 @@ export function registerIpc(deps: IpcDeps): void {
     deps.setInteractive(state)
   })
 
-  handleIpc(IPC.chatSet, (_event, rect: ScreenRect | null): AppConfig => {
-    return store.patch({ overlay: { chat: rect } })
+  handleIpc(IPC.chatSet, (_event, rect: unknown): AppConfig => {
+    // `null` resets the chat area to the whole window; anything malformed keeps the
+    // current layout, and a real rect is clamped to the selected display in main.
+    if (rect === null) return store.patch({ overlay: { chat: null } })
+    if (!rect || typeof rect !== 'object' || Array.isArray(rect)) return store.get()
+    return store.patch({ overlay: { chat: clampChatRect(rect as ScreenRect) } })
   })
 
   handleIpc(IPC.openExternal, (_event, url: unknown): void => {
